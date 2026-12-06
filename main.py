@@ -1,87 +1,153 @@
-# Tiny engine starter (MIT, see LICENSE): a working checkers entry to start
-# from. It plays every game of the gauntlet through the env at
-# MAKEFUN_ENV_URL: POST /game {} serves the game in play, POST /move
-# {game, move} plays a move, and the loop ends when the env answers status
-# "done".
-#
-# Its checkers is one move deep: of the legal moves the env lists (a
-# capture is compulsory, so when one exists they all capture), it plays the
-# one that takes the most pieces, then one that crowns a man, then one that
-# moves a man rather than a king, then the first in the env's order. No
-# clock and no random: the same position always gets the same move, so the
-# trial's replay matches.
-#
-# Make it stronger with a real search under a fixed node or depth budget,
-# never a clock: the env keeps your clock (clock_ms for the trial,
-# clock_left_ms in every answer), and a move sized from it can differ on
-# the replay. The house engines vary by the trial's sealed seed, so a line
-# memorised from one game need not win the next. The rule: this file is
-# the whole engine, at most 4,096 bytes as committed, Python 3.13 standard
-# library only.
+import json,os,urllib.request as U
+E=os.environ.get("MAKEFUN_ENV_URL")
+F="abcdefgh"
+D=(-9,9,-7,7)
+ROW=(0,0,2,3,5,8,12,15)
 
-import json
-import os
-import sys
-import urllib.error
-import urllib.request
+def q(p,d):
+    r=U.Request(E+p,json.dumps(d).encode(),{"Content-Type":"application/json"})
+    return json.loads(U.urlopen(r,timeout=40).read())
 
-ENV_URL = os.environ.get("MAKEFUN_ENV_URL") or sys.exit("MAKEFUN_ENV_URL is not set")
-FILES = "abcdefgh"
+def pa(s):
+    b=[0]*64
+    for k,c in enumerate(s.split()[0]):
+        if c!='.':
+            r=k//4
+            b[r*8+(k%4)*2+(r%2)]=c
+    return b
 
+def nm(i):
+    return F[i%8]+str(i//8+1)
 
-def post(path, body):
-    """POST a JSON body to the env and return its JSON answer."""
-    req = urllib.request.Request(
-        ENV_URL + path,
-        data=json.dumps(body).encode(),
-        headers={"content-type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req) as res:
-            return json.load(res)
-    except urllib.error.HTTPError as e:
-        sys.exit(f"{path}: HTTP {e.code} {e.read().decode(errors='replace')}")
+def jm(b,i,s,pt):
+    p=b[i];k=p.isupper();r=[]
+    for d in D:
+        if not k and ((s=='b')!=(d>0)):continue
+        df=1 if d in(9,-7)else -1
+        if not 0<=i%8+df<8:continue
+        j=i+d
+        if j<0 or j>63 or not b[j] or b[j].lower()==s:continue
+        if not 0<=j%8+df<8:continue
+        t=j+d
+        if t<0 or t>63 or b[t]:continue
+        nb=list(b);nb[i]=0;nb[j]=0
+        cr=(not k)and((s=='b'and t//8==7)or(s=='w'and t//8==0))
+        nb[t]='B'if(k or cr)else s
+        if cr:r.append(pt+[t])
+        else:
+            z=jm(nb,t,s,pt+[t])
+            r+=z if z else [pt+[t]]
+    return r
 
+C={}
+def mv(b,s):
+    k=(tuple(b),s)
+    if k in C:return C[k]
+    c=[]
+    for i in range(64):
+        if b[i]and b[i].lower()==s:c+=jm(b,i,s,[i])
+    if c:
+        C[k]=c;return c
+    o=[]
+    for i in range(64):
+        p=b[i]
+        if not p or p.lower()!=s:continue
+        k=p.isupper()
+        for d in D:
+            if not k and ((s=='b')!=(d>0)):continue
+            df=1 if d in(9,-7)else -1
+            if not 0<=i%8+df<8:continue
+            j=i+d
+            if 0<=j<64 and not b[j]:o.append([i,j])
+    if len(C)<400000:C[k]=o
+    return o
 
-def board_of(position):
-    """The position's pieces as {square: letter}, e.g. {"a1": "b", "h8": "W"}.
+def ap(b,p,s):
+    nb=list(b);i=p[0];t=p[-1]
+    for a,c in zip(p,p[1:]):
+        if abs(c-a)>9:nb[(a+c)//2]=0
+    k=nb[i].isupper();nb[i]=0
+    cr=(not k)and((s=='b'and t//8==7)or(s=='w'and t//8==0))
+    nb[t]='B'if(k or cr)else s
+    return nb
 
-    The position's first field holds one letter for each dark square, rank by
-    rank from Black's side: a1 c1 e1 g1, b2 d2 f2 h2, ... b8 d8 f8 h8.
-    """
-    board = {}
-    for i, letter in enumerate(position.split()[0]):
-        rank = i // 4
-        file = (i % 4) * 2 + rank % 2
-        board[FILES[file] + str(rank + 1)] = letter
-    return board
+def ev(b):
+    v=0;nb=0;nw=0
+    for i,p in enumerate(b):
+        if not p:continue
+        f=i%8;r=i//8;e=3 if f in(0,7) else 0
+        if p=='B':v+=190-e
+        elif p=='W':v-=190-e
+        elif p=='b':
+            v+=100+ROW[r]-e;nb+=1
+            if r==0:v+=6
+        else:
+            v-=100+ROW[7-r]-e;nw+=1
+            if r==7:v-=6
+    if nb>nw:v+=8*(nb-nw)
+    elif nw>nb:v-=8*(nw-nb)
+    return v
 
+def qs(b,s,a,be,n):
+    n[0]-=1
+    m=mv(b,s)
+    if not m:return -9999
+    if abs(m[0][0]-m[0][1])<10 or n[0]<1:return ev(b) if s=='b'else -ev(b)
+    v=ev(b) if s=='b'else -ev(b)
+    if v>a:a=v
+    if a>=be:return a
+    o='w'if s=='b'else'b'
+    for p in m:
+        v2=-qs(ap(b,p,s),o,-be,-a,n)
+        if v2>v:v=v2
+        if v>a:a=v
+        if a>=be:break
+    return v
 
-def squares(move):
-    """A move's squares in turn: "a3c5e7" is ["a3", "c5", "e7"]."""
-    return [move[i:i + 2] for i in range(0, len(move), 2)]
+def ab(b,s,d,a,be,n):
+    n[0]-=1
+    m=mv(b,s)
+    if not m:return -9999
+    cap=abs(m[0][0]-m[0][1])>9
+    if n[0]<1:
+        return ev(b) if s=='b' else -ev(b)
+    if d<1:
+        return qs(b,s,a,be,n)
+    m.sort(key=lambda p:(abs(p[0]-p[1])<10,len(p)),reverse=True)
+    best=-10000
+    for p in m:
+        v=-ab(ap(b,p,s),'w'if s=='b'else'b',d-1,-be,-a,n)
+        if v>best:best=v
+        if v>a:a=v
+        if a>=be:break
+    return best
 
+def pick(b,s):
+    m=mv(b,s)
+    if len(m)==1:return m[0]
+    m.sort(key=lambda p:(abs(p[0]-p[1])<10,len(p)),reverse=True)
+    best=m[0];o='w'if s=='b'else'b'
+    n=[6000]
+    for d in(2,4,6,8):
+        if n[0]<1:break
+        bv=-10000;bp=None
+        for p in ([best]+m if d>2 else m):
+            v=-ab(ap(b,p,s),o,d-1,-10000,10000,n)
+            if v>bv:bv=v;bp=p
+        if bp:best=bp
+    return best
 
-def choose(position, legal):
-    """The legal move that takes the most, with the fixed tie-break."""
-    board = board_of(position)
-
-    def rank(move):
-        path = squares(move)
-        piece = board[path[0]]
-        jumps = len(path) - 1 if abs(int(path[1][1]) - int(path[0][1])) == 2 else 0
-        far = "8" if piece == "b" else "1" if piece == "w" else None
-        crowns = far is not None and path[-1][1] == far
-        return (-jumps, not crowns, piece.isupper())
-
-    return min(legal, key=rank)
-
-
-while True:
-    g = post("/game", {})
-    if g["status"] == "done":
-        break
-    while g["status"] == "your_move":
-        g = post("/move", {"game": g["game"], "move": choose(g["position"], g["legal_moves"])})
-    print(f"game {g['game']}: {g['outcome']} by {g['reason']}", file=sys.stderr)
-print(f"done: {g.get('wins')} won, {g.get('draws')} drawn, {g.get('losses')} lost", file=sys.stderr)
+g=q("/game",{})
+while 1:
+    if g.get("status")=="your_move":
+        lg=g.get("legal_moves")or[]
+        b=pa(g["position"]);s=g["position"].split()[1]
+        try:t="".join(nm(x)for x in pick(b,s))
+        except Exception:t=None
+        if not t or t not in lg:
+            if not lg:break
+            t=lg[0]
+        g=q("/move",{"game":g["game"],"move":t})
+    else:
+        if not g.get("next_game"):break
+        g=q("/game",{})
